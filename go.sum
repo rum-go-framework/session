@@ -1,0 +1,10 @@
+github.com/alexedwards/scs/v2 v2.9.0 h1:xa05mVpwTBm1iLeTMNFfAWpKUm4fXAW7CeAViqBVS90=
+github.com/alexedwards/scs/v2 v2.9.0/go.mod h1:ToaROZxyKukJKT/xLcVQAChi5k6+Pn1Gvmdl7h3RRj8=
+github.com/rum-go-framework/authn v0.1.0 h1:eDS6/HtjAI8Xw9mLTX0Yn5R8g6hg6/OjyfzzuyNPZnU=
+github.com/rum-go-framework/authn v0.1.0/go.mod h1:1vZdCBz7dmIA9iLsIUUJoj+suwH834hbDBrOjWPmTYQ=
+github.com/rum-go-framework/password v0.1.0 h1:S03KdFrhydmTRwtgajTP1Pv7dGEFLck0zQqLs3e8XVY=
+github.com/rum-go-framework/password v0.1.0/go.mod h1:jS9HHregZNWIAD8VpS64YwrtfH5FgkTfBIBz1yJaA+w=
+golang.org/x/crypto v0.45.0 h1:jMBrvKuj23MTlT0bQEOBcAE0mjg8mK9RXFhRH6nyF3Q=
+golang.org/x/crypto v0.45.0/go.mod h1:XTGrrkGJve7CYK7J8PEww4aY7gM3qMCElcJQ8n8JdX4=
+golang.org/x/sys v0.38.0 h1:3yZWxaJjBmCWXqhN1qh02AkOnCQ1poK6oF+a7xWL6Gc=
+golang.org/x/sys v0.38.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=

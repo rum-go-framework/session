@@ -47,7 +47,11 @@ func NewAuthenticator(sm *scs.SessionManager) authn.Authenticator {
 
 // Login binds the session to id. The token is renewed first so that a session
 // ID planted before authentication (session fixation) is useless afterwards.
+// An empty id is rejected: NewAuthenticator treats it as "not logged in".
 func Login(ctx context.Context, sm *scs.SessionManager, id string) error {
+	if id == "" {
+		return errors.New("session: login requires a non-empty user id")
+	}
 	if err := sm.RenewToken(ctx); err != nil {
 		return fmt.Errorf("session: renew token: %w", err)
 	}

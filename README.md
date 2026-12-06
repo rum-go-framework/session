@@ -89,12 +89,12 @@ func main() {
 
 | Name | Description |
 |---|---|
-| `NewSessionManager(store scs.Store, opts ...Option) *scs.SessionManager` | scs manager with the defaults below. Panics on a nil store. |
+| `NewSessionManager(store scs.Store, opts ...Option) *scs.SessionManager` | scs manager with the defaults below, tokens stored hashed. Panics on a nil store. |
 | `WithLifetime(d)` | Absolute session lifetime. scs default: 24h. |
 | `WithIdleTimeout(d)` | Expire after `d` without a request. scs default: none. |
 | `Option` | `func(*scs.SessionManager)`; write your own for anything else. |
 | `NewAuthenticator(sm) authn.Authenticator` | Returns `Subject{Method: session.Method, ID: <id>}` for a logged-in session, a zero `Subject` otherwise. Never returns an error. |
-| `Login(ctx, sm, id) error` | Renews the session token, then stores `id`. |
+| `Login(ctx, sm, id) error` | Renews the session token, then stores `id`. Rejects an empty `id` with an error. |
 | `Logout(ctx, sm) error` | Destroys the session. |
 | `CheckCredentials(ctx, store, login, pw) (id string, err error)` | Verifies a password against the stored Argon2id hash. |
 | `CredentialStore` | `FindByLogin(ctx, login) (id, phcHash string, err error)`; your lookup. |
@@ -118,6 +118,7 @@ Errors to check with `errors.Is`:
 | `Cookie.Name` / `Path` / `Domain` | `session` / `/` / unset (host-only), scs defaults |
 | `Cookie.Persist` | `true`, scs default: the cookie survives browser restarts until the lifetime ends |
 | `Lifetime` | 24h, scs default |
+| `HashTokenInStore` | `true`: the store holds a hash of the token, so a leaked store dump cannot be replayed as cookies |
 
 Everything else is plain scs configuration on the returned manager, set after construction:
 
@@ -125,16 +126,17 @@ Everything else is plain scs configuration on the returned manager, set after co
 sm := session.NewSessionManager(store)
 sm.Cookie.Name = "__Host-session"  // host-only prefix: needs Secure, Path=/ and no Domain, which is what you get
 sm.Cookie.Persist = false          // cookie is dropped when the browser closes
-sm.HashTokenInStore = true         // store a hash of the token, so a leaked store cannot be replayed
 ```
 
 `Secure` means browsers will not send the cookie over plain HTTP (localhost is exempt in current browsers). For a local non-TLS setup set `sm.Cookie.Secure = false` explicitly, in development only.
+
+Enabling `HashTokenInStore` by default makes sessions stored with raw tokens unreadable after an upgrade (users log in once more); set `sm.HashTokenInStore = false` to keep the old behaviour.
 
 `SameSite=Lax` is not CSRF protection by itself: it still sends the cookie on top-level cross-site GET navigations. This module ships no CSRF defence, so never change state on GET, and protect state-changing routes yourself (for example `http.NewCrossOriginProtection()`, Go 1.25+).
 
 ## Login, renewal and logout
 
-- `Login` calls `RenewToken` before storing the ID: the old token is deleted from the store, a new one is issued and the absolute lifetime restarts. A session ID an attacker planted before authentication (session fixation) is useless afterwards. Any other values already in the session are kept; call `sm.Clear(ctx)` before `Login` if pre-login data must not carry over.
+- `Login` rejects an empty ID (the authenticator would read it back as "not logged in") and calls `RenewToken` before storing the ID: the old token is deleted from the store, a new one is issued and the absolute lifetime restarts. A session ID an attacker planted before authentication (session fixation) is useless afterwards. Any other values already in the session are kept; call `sm.Clear(ctx)` before `Login` if pre-login data must not carry over.
 - `Logout` calls `Destroy`: the server-side session is deleted and the cookie is expired, so a stolen copy of the old token stops working immediately. Only the current session is destroyed; the module has no "log out everywhere".
 - The session stores only the user ID. It is not re-checked against your user table by this module, so a deleted or suspended user keeps authenticating until the session expires, unless the `build` callback of `authn.Middleware` rejects them (return an error wrapping `authn.ErrUnauthenticated`).
 - With `WithIdleTimeout`, scs re-saves the session to the store on every request to push the expiry forward.

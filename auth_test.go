@@ -96,6 +96,20 @@ func TestLoginWithoutPriorSession(t *testing.T) {
 	}
 }
 
+func TestLoginRejectsEmptyID(t *testing.T) {
+	sm := NewSessionManager(memstore.New())
+	ctx, err := sm.Load(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Login(ctx, sm, ""); err == nil {
+		t.Error("Login accepted an empty user id")
+	}
+	if got := sm.GetString(ctx, subjectKey); got != "" {
+		t.Errorf("empty id was stored: %q", got)
+	}
+}
+
 func TestAuthenticatorWithoutCookie(t *testing.T) {
 	h, _ := newApp(t)
 

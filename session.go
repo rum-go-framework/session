@@ -31,13 +31,17 @@ func WithIdleTimeout(d time.Duration) Option {
 // NewSessionManager returns an *scs.SessionManager backed by store, with secure
 // cookie defaults applied. The store is mandatory (scs.New would silently fall
 // back to an in-memory store, which is wrong for production and multi-instance
-// deploys), so a nil store panics: it is a programmer error.
+// deploys), so a nil store panics: it is a programmer error. Session tokens are
+// stored hashed (HashTokenInStore).
 func NewSessionManager(store scs.Store, opts ...Option) *scs.SessionManager {
 	if store == nil {
 		panic("session: NewSessionManager requires a non-nil store")
 	}
 	sm := scs.New()
 	sm.Store = store
+
+	// A leaked or read-only store dump must not yield replayable cookies.
+	sm.HashTokenInStore = true
 
 	sm.Cookie.HttpOnly = true
 	sm.Cookie.Secure = true

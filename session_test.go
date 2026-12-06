@@ -40,6 +40,9 @@ func TestNewSessionManagerAppliesSecureCookieDefaults(t *testing.T) {
 	if sm.Cookie.SameSite != http.SameSiteLaxMode {
 		t.Errorf("expected SameSite Lax, got %v", sm.Cookie.SameSite)
 	}
+	if !sm.HashTokenInStore {
+		t.Error("expected HashTokenInStore to be true")
+	}
 }
 
 func TestNewSessionManagerOptions(t *testing.T) {

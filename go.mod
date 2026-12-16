@@ -4,7 +4,7 @@ go 1.25
 
 require (
 	github.com/alexedwards/scs/v2 v2.9.0
-	github.com/rum-go-framework/authn v0.1.0
+	github.com/rum-go-framework/authn v0.2.0
 	github.com/rum-go-framework/password v0.1.0
 )
 

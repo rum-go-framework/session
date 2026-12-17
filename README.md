@@ -4,6 +4,8 @@ Cookie sessions for `net/http`: a secure-default preset for [scs](https://github
 
 Use it for browser apps that log users in with a login and password. For machine clients use an API-key authenticator instead; combine both with `authn.AnyOf`.
 
+Sessions are bound to the password they were opened with, so changing a password ends every session opened with the old one. One-time links let a user set a password after a reset or an invitation.
+
 It is deliberately thin: `NewSessionManager` returns the real `*scs.SessionManager`. The whole scs API (`Put`, `Get`, `Clear`, `RememberMe`, ...) stays available.
 
 ## Install
@@ -45,16 +47,26 @@ func (users) FindByLogin(
 
 type userCtx struct{ ID string }
 
+// currentHash loads the user's current password hash by ID.
+func currentHash(ctx context.Context, id string) (string, error) {
+	return "", session.ErrUserNotFound
+}
+
 func main() {
 	sm := session.NewSessionManager(memstore.New(),
 		session.WithLifetime(12*time.Hour),
 		session.WithIdleTimeout(30*time.Minute),
 	)
 
-	// Runs on every request that carries a session; return an error
+	// Runs on every request that carries a session. Return an error
 	// wrapping authn.ErrUnauthenticated for deleted or suspended
-	// users (-> 401).
+	// users, and for a session opened with a password that has
+	// since changed (-> 401).
 	build := func(ctx context.Context, s authn.Subject) (userCtx, error) {
+		hash, err := currentHash(ctx, s.ID) // SELECT password_hash ...
+		if err != nil || !session.MatchesPassword(ctx, sm, hash) {
+			return userCtx{}, authn.ErrUnauthenticated
+		}
 		return userCtx{ID: s.ID}, nil
 	}
 	requireUser := authn.Middleware(
@@ -64,7 +76,7 @@ func main() {
 	mux.HandleFunc("POST /login", func(
 		w http.ResponseWriter, r *http.Request,
 	) {
-		id, err := session.CheckCredentials(r.Context(), users{},
+		who, err := session.CheckCredentials(r.Context(), users{},
 			r.PostFormValue("login"), r.PostFormValue("password"))
 		switch {
 		case errors.Is(err, session.ErrInvalidCredentials):
@@ -80,7 +92,7 @@ func main() {
 		}
 		// Login must run before anything is written to w,
 		// see "Anti-patterns".
-		if err := session.Login(r.Context(), sm, id); err != nil {
+		if err := session.Login(r.Context(), sm, who); err != nil {
 			log.Println("login:", err)
 			http.Error(w,
 				http.StatusText(http.StatusInternalServerError),
@@ -117,10 +129,15 @@ func main() {
 | `WithIdleTimeout` | Expire after a period without a request. |
 | `Option` | Configures the scs manager. |
 | `NewAuthenticator` | `authn.Authenticator` backed by the session. |
-| `Login` | Renews the session token, then stores the ID. |
+| `Login` | Renews the session token, then stores the identity. |
 | `Logout` | Destroys the session. |
 | `CheckCredentials` | Verifies a password against the stored hash. |
+| `Identity` | Who `CheckCredentials` verified, and against which hash. |
+| `MatchesPassword` | Whether the session still matches the current password hash. |
+| `PasswordFingerprint` | Non-secret stand-in for a password hash. |
 | `CredentialStore` | Your login lookup. |
+| `NewLinks` | One-time password links: `Issue`, `Resolve`, `Delete`. |
+| `ErrInvalidLink` | Any unusable link. |
 | `Method` | `"session"`, the `Subject.Method` it sets. |
 
 ### NewSessionManager
@@ -161,10 +178,12 @@ Returns `Subject{Method: session.Method, ID: <id>}` for a logged-in session, a z
 ### Login
 
 ```go
-func Login(ctx context.Context, sm *scs.SessionManager, id string) error
+func Login(
+	ctx context.Context, sm *scs.SessionManager, who Identity,
+) error
 ```
 
-Renews the session token, then stores `id`. It rejects an empty `id` with an error.
+Renews the session token, then stores the user ID and the password fingerprint. It rejects an empty ID or fingerprint with an error.
 
 ### Logout
 
@@ -179,10 +198,23 @@ Destroys the session.
 ```go
 func CheckCredentials(
 	ctx context.Context, store CredentialStore, login, pw string,
-) (id string, err error)
+) (Identity, error)
+
+type Identity struct{ ID, Fingerprint string }
 ```
 
-Verifies a password against the stored Argon2id hash.
+Verifies a password against the stored Argon2id hash. The fingerprint is taken from the very hash that was verified, so a login that raced with a password change is bound to the old password. A user whose stored hash is empty (invited, no password yet) gets `ErrInvalidCredentials`, like an unknown login.
+
+### MatchesPassword
+
+```go
+func MatchesPassword(
+	ctx context.Context, sm *scs.SessionManager, phcHash string,
+) bool
+func PasswordFingerprint(phcHash string) string
+```
+
+`MatchesPassword` reports whether the session was opened with the password whose current hash is `phcHash`. A session without a fingerprint (one created before this existed) never matches: those users log in once more. The comparison is constant-time. `PasswordFingerprint` is a domain-separated SHA-256 of the PHC string, never the hash itself.
 
 ### CredentialStore
 
@@ -197,6 +229,7 @@ Your lookup of a login to its ID and stored hash.
 Check these with `errors.Is`:
 
 - `ErrInvalidCredentials`: unknown login or wrong password. Same error, and the same hashing work, for both, so neither the response nor its timing reveals which accounts exist.
+- `ErrInvalidLink`: see "Password links".
 - `ErrUserNotFound`: returned **by your** `CredentialStore` for an unknown login (wrapping is fine). `CheckCredentials` never returns it.
 - Anything else (store failure, `password.ErrInvalidHash` for a corrupt stored hash) is an infrastructure problem: log it, answer 500, never echo it to the client.
 
@@ -249,15 +282,67 @@ Any other values already in the session are kept; call `sm.Clear(ctx)` before `L
 
 ### Logout
 
-`Logout` calls `Destroy`: the server-side session is deleted and the cookie is expired, so a stolen copy of the old token stops working immediately. Only the current session is destroyed; the module has no "log out everywhere".
+`Logout` calls `Destroy`: the server-side session is deleted and the cookie is expired, so a stolen copy of the old token stops working immediately. Only the current session is destroyed; to end every session of a user, change their password, see "Ending sessions when the password changes".
 
 ### Other behaviour
 
-- The session stores only the user ID. This module does not re-check it against your user table.
+- The session stores the user ID and a fingerprint of the password it was opened with. This module does not re-check either against your user table.
 - A deleted or suspended user keeps authenticating until the session expires, unless the `build` callback of `authn.Middleware` rejects them (return an error wrapping `authn.ErrUnauthenticated`).
 - With `WithIdleTimeout`, scs re-saves the session to the store on every request to push the expiry forward.
 - `CheckCredentials` verifies with `password.Verify`; it does not upgrade hashes.
 - Call `password.NeedsRehash` after a successful check if you want to migrate parameters.
+
+## Ending sessions when the password changes
+
+The current password hash is the version of a user's credentials, so nothing is added to your users table. `Login` stores a fingerprint of the hash that was verified; on every authenticated request your `build` callback loads the user's current hash and calls `MatchesPassword`. After a password change the hash differs, the fingerprint no longer matches, and every session opened with the old password gets a 401 on its next request, whichever store holds it. A long-lived connection that rechecks credentials (a WebSocket) is closed the same way, if the recheck runs your `build` callback.
+
+The module does not delete sessions from the store. With an idle timeout, scs saves the session at the end of every request, so a request in flight during the deletion would bring the session back. Comparing against the user's current hash has no such window. It does cost one lookup per authenticated request.
+
+## Password links
+
+A reset and an invitation are the same thing: a one-time link to a page where the user sets a password. An invited user is a user whose stored hash is empty.
+
+```go
+// A store of its own: never the one holding sessions.
+links := session.NewLinks(
+	goredisstore.NewWithPrefix(client, "pwlink:"))
+
+// Reset: short ttl. Invitation: long ttl, and hash is "".
+token, err := links.Issue(ctx, id, currentPHCHash, time.Hour)
+// Mail <public url>/set-password#token=<token>. The URL comes
+// from configuration, never from the Host header.
+
+// On submit:
+id, oldHash, err := links.Resolve(ctx, token, currentHash)
+if errors.Is(err, session.ErrInvalidLink) { /* 400 */ }
+// Check the password policy here: a refusal must not use up the link.
+newHash, _ := password.Hash(newPassword)
+// UPDATE users SET password_hash = $new
+//   WHERE id = $id AND password_hash = $old
+// Zero rows: treat as ErrInvalidLink.
+_ = links.Delete(ctx, token)
+```
+
+```go
+func NewLinks(store scs.CtxStore) *Links
+func (l *Links) Issue(
+	ctx context.Context, userID, phcHash string, ttl time.Duration,
+) (token string, err error)
+func (l *Links) Resolve(
+	ctx context.Context, token string,
+	currentHash func(ctx context.Context, id string) (string, error),
+) (id, phcHash string, err error)
+func (l *Links) Delete(ctx context.Context, token string) error
+```
+
+- The token is 32 random bytes in base64url. Only its SHA-256 is stored, with the user ID and the fingerprint of the password hash at issue time. Give the links their own store (`goredisstore.NewWithPrefix(client, "pwlink:")`); `memstore` does not implement `scs.CtxStore`, so wrap it in tests.
+- `Resolve` returns `ErrInvalidLink` for a malformed, unknown, expired, used or superseded token, and for a user who no longer exists: one error, so nothing tells a guesser which. A token stops resolving as soon as the user's hash changes, which also invalidates the older links of a user who asked twice.
+- `currentHash` loads the hash by user ID and returns `ErrUserNotFound` (wrapping is fine) for an unknown one. `Resolve` returns that hash so your update can be conditional on it.
+- Single use comes from your database, not from `Delete`: two requests can both resolve before either deletes. Make the write conditional on the old hash and treat zero rows as `ErrInvalidLink`. `Delete` is best effort cleanup.
+- `Resolve` does not consume the token. Validate the password policy after it and before the write, so a refused weak password leaves the link usable.
+- Hash the new password only after `Resolve` succeeded: Argon2id is expensive, and the link check is what keeps anonymous requests from spending it.
+- Rate limit issuing per IP and per email, and always answer the same way whether the account exists.
+- Changing the password also ends the sessions opened with the old one, see above. The link does not log anyone in.
 
 ## Choosing a store
 
@@ -284,7 +369,7 @@ This is session fixation: writing the user ID yourself skips token renewal.
 sm.Put(r.Context(), "user_id", id)
 
 // Right
-session.Login(r.Context(), sm, id)
+session.Login(r.Context(), sm, who)
 ```
 
 ### Changing the session after the response has started
@@ -294,12 +379,12 @@ scs writes the cookie and saves the session when the handler first calls `Write`
 ```go
 http.Redirect(w, r, "/", http.StatusSeeOther)
 // Wrong: too late
-session.Login(r.Context(), sm, id)
+session.Login(r.Context(), sm, who)
 ```
 
 ```go
 // Right: first
-session.Login(r.Context(), sm, id)
+session.Login(r.Context(), sm, who)
 http.Redirect(w, r, "/", http.StatusSeeOther)
 ```
 
@@ -326,6 +411,10 @@ Setting `Secure = false` or `SameSite = None` in production to make something wo
 ### Leaving rate limiting out
 
 Rate limiting is the application's job: `CheckCredentials` is deliberately slow per call but does not throttle attempts. Limit the login route per IP and per login.
+
+### Sharing the session store with password links
+
+Links in the session store share its namespace. Give `NewLinks` its own store or prefix.
 
 ### Using scs.New() or memstore in production
 

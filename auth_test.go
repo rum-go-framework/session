@@ -2,9 +2,12 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/alexedwards/scs/v2"
@@ -25,7 +28,7 @@ func newApp(t *testing.T) (http.Handler, *scs.SessionManager) {
 		sm.Put(r.Context(), "visited", true)
 	})
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		if err := Login(r.Context(), sm, "u1"); err != nil {
+		if err := Login(r.Context(), sm, Identity{ID: "u1", Fingerprint: PasswordFingerprint(testHash)}); err != nil {
 			http.Error(w, err.Error(), 500)
 		}
 	})
@@ -44,6 +47,9 @@ func newApp(t *testing.T) (http.Handler, *scs.SessionManager) {
 	})
 	return sm.LoadAndSave(mux), sm
 }
+
+// testHash only needs to look like a distinct PHC string: sessions never parse it.
+const testHash = "$argon2id$test-hash-one"
 
 func do(h http.Handler, path string, c *http.Cookie) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodGet, path, nil)
@@ -96,17 +102,19 @@ func TestLoginWithoutPriorSession(t *testing.T) {
 	}
 }
 
-func TestLoginRejectsEmptyID(t *testing.T) {
+func TestLoginRejectsIncompleteIdentity(t *testing.T) {
 	sm := NewSessionManager(memstore.New())
 	ctx, err := sm.Load(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Login(ctx, sm, ""); err == nil {
-		t.Error("Login accepted an empty user id")
+	for _, who := range []Identity{{}, {ID: "u1"}, {Fingerprint: "fp"}} {
+		if err := Login(ctx, sm, who); err == nil {
+			t.Errorf("Login accepted %+v", who)
+		}
 	}
 	if got := sm.GetString(ctx, subjectKey); got != "" {
-		t.Errorf("empty id was stored: %q", got)
+		t.Errorf("incomplete identity was stored: %q", got)
 	}
 }
 
@@ -156,7 +164,7 @@ func TestCheckCredentials(t *testing.T) {
 		name    string
 		store   fakeCreds
 		pw      string
-		wantID  string
+		wantID  string // "" when no identity is expected
 		wantErr error
 	}{
 		{"ok", fakeCreds{id: "u1", hash: hash}, "right", "u1", nil},
@@ -164,17 +172,21 @@ func TestCheckCredentials(t *testing.T) {
 		{"unknown user", fakeCreds{err: ErrUserNotFound}, "right", "", ErrInvalidCredentials},
 		{"unknown user wrapped", fakeCreds{err: errors.Join(errors.New("sql: no rows"), ErrUserNotFound)}, "right", "", ErrInvalidCredentials},
 		{"store error", fakeCreds{err: storeErr}, "right", "", storeErr},
+		{"invited user without password", fakeCreds{id: "u1", hash: ""}, "", "", ErrInvalidCredentials},
 		{"corrupt stored hash", fakeCreds{id: "u1", hash: "garbage"}, "right", "", password.ErrInvalidHash},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			id, err := CheckCredentials(context.Background(), tt.store, "alice", tt.pw)
+			who, err := CheckCredentials(context.Background(), tt.store, "alice", tt.pw)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
-			if id != tt.wantID {
-				t.Errorf("id = %q, want %q", id, tt.wantID)
+			if who.ID != tt.wantID {
+				t.Errorf("id = %q, want %q", who.ID, tt.wantID)
+			}
+			if tt.wantID != "" && who.Fingerprint != PasswordFingerprint(tt.store.hash) {
+				t.Errorf("fingerprint = %q, want the one of the verified hash", who.Fingerprint)
 			}
 		})
 	}
@@ -185,5 +197,61 @@ func TestCheckCredentialsHidesStoreErrorBehindInvalidCredentials(t *testing.T) {
 
 	if errors.Is(err, ErrUserNotFound) {
 		t.Error("ErrUserNotFound leaked to the caller; it would reveal account existence")
+	}
+}
+
+func TestPasswordFingerprint(t *testing.T) {
+	const hash = "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$a2V5"
+
+	fp := PasswordFingerprint(hash)
+
+	if fp == "" || fp != PasswordFingerprint(hash) {
+		t.Fatalf("fingerprint %q is not stable", fp)
+	}
+	if fp == PasswordFingerprint(hash+"x") || fp == PasswordFingerprint("") {
+		t.Error("different hashes share a fingerprint")
+	}
+	if strings.Contains(fp, "a2V5") || strings.Contains(fp, "c2FsdA") {
+		t.Errorf("fingerprint %q leaks the hash", fp)
+	}
+	raw := sha256.Sum256([]byte(hash))
+	if fp == base64.RawURLEncoding.EncodeToString(raw[:]) {
+		t.Error("fingerprint is not domain separated")
+	}
+}
+
+func TestMatchesPassword(t *testing.T) {
+	newHash := "$argon2id$test-hash-two"
+	tests := []struct {
+		name      string
+		login     *Identity // nil: the session has no fingerprint
+		phcHash   string
+		wantMatch bool
+	}{
+		{"same hash", &Identity{ID: "u1", Fingerprint: PasswordFingerprint(testHash)}, testHash, true},
+		{"password changed", &Identity{ID: "u1", Fingerprint: PasswordFingerprint(testHash)}, newHash, false},
+		{"user lost the password", &Identity{ID: "u1", Fingerprint: PasswordFingerprint(testHash)}, "", false},
+		{"session without fingerprint", nil, "", false},
+		{"session without fingerprint, real hash", nil, testHash, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := NewSessionManager(memstore.New())
+			ctx, err := sm.Load(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.login != nil {
+				if err := Login(ctx, sm, *tt.login); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				sm.Put(ctx, subjectKey, "u1") // a session from before fingerprints
+			}
+
+			if got := MatchesPassword(ctx, sm, tt.phcHash); got != tt.wantMatch {
+				t.Errorf("MatchesPassword = %v, want %v", got, tt.wantMatch)
+			}
+		})
 	}
 }
